@@ -38,6 +38,8 @@ def parse():
     p.add_argument("--no-train", action="store_true", help="fail instead of training if the weights are missing")
     p.add_argument("--retrain-reference", action="store_true",
                    help="allow training seed-0 weights when the reference file is missing (results not comparable)")
+    p.add_argument("--idle-w", type=float, default=None, help=argparse.SUPPRESS)       # set by the parent process
+    p.add_argument("--idle-pstate", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--hf-repo", default=None, help="Hugging Face repo to fetch missing weights from, e.g. user/fno-energy-bench")
     return p.parse_args()
 
@@ -76,7 +78,8 @@ def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
     log = run.log
     proto = B.PROTOCOL_QUICK if a.quick else B.PROTOCOL_FULL
     run.save_meta(gpu=gpu, idle_true_W=idle_w, idle_pstate=idle_pstate, protocol=proto, data=a.data, model=a.model,
-                  seed=seed, data_seed=a.data_seed, quick=a.quick, stages=a.stages, torch=torch.__version__)
+                  seed=seed, data_seed=a.data_seed, quick=a.quick, stages=a.stages, torch=torch.__version__,
+                  fresh_process=True, idle_measured_in=("parent process" if a.idle_w is not None else "this process"))
     summary = dict(gpu=tag, data=a.data, model=a.model, seed=seed, quick=a.quick)
     try:
         ds = get_dataset(a.data, work_dir=work, quick=a.quick, data_seed=a.data_seed, log=log)
@@ -195,17 +198,37 @@ def main():
     os.makedirs(a.work, exist_ok=True)
     os.makedirs(a.out, exist_ok=True)
 
-    # True idle is measured once, BEFORE any computation on the GPU.
+    # True idle is measured once, BEFORE any computation on the GPU, then passed to each seed's process.
     from fnobench.bench import PROTOCOL_FULL, PROTOCOL_QUICK
     from fnobench.energy import gpu_info, gpu_tag, measure_true_idle
     proto = PROTOCOL_QUICK if a.quick else PROTOCOL_FULL
-    idle_w, idle_ps = measure_true_idle(proto["idle_settle_s"], proto["idle_measure_s"])
+    if a.idle_w is None:
+        idle_w, idle_ps = measure_true_idle(proto["idle_settle_s"], proto["idle_measure_s"])
+    else:
+        idle_w, idle_ps = a.idle_w, a.idle_pstate
     gpu = gpu_info(idle_w)
     tag = gpu_tag(gpu)
-    print(f"GPU {gpu.get('name', gpu['device'])} | true idle {idle_w:.1f} W (P{idle_ps}) | work {a.work}")
-
     seeds = a.seeds if a.seeds is not None else [a.seed if a.seed is not None else 0]
-    ok = [one_run(a, s, idle_w, idle_ps, gpu, tag) for s in seeds]
+
+    if len(seeds) == 1:
+        print(f"GPU {gpu.get('name', gpu['device'])} | true idle {idle_w:.1f} W (P{idle_ps}) | work {a.work}", flush=True)
+        ok = one_run(a, seeds[0], idle_w, idle_ps, gpu, tag)
+        sys.exit(0 if ok else 1)
+
+    # Several seeds: one fresh process per seed, so that no state (compiled graphs, CUDA Graph pools,
+    # profiler hooks, allocator fragmentation) carries over from one seed to the next.
+    import subprocess
+    print(f"GPU {gpu.get('name', gpu['device'])} | true idle {idle_w:.1f} W (P{idle_ps}) | {len(seeds)} seeds, "
+          f"one process each | work {a.work}", flush=True)
+    base = [sys.executable, os.path.abspath(__file__), "--data", a.data, "--model", a.model,
+            "--data-seed", str(a.data_seed), "--stages", *a.stages, "--work", a.work, "--out", a.out,
+            "--idle-w", repr(idle_w)] + (["--idle-pstate", str(idle_ps)] if idle_ps is not None else [])
+    for flag in ["quick", "no_train", "retrain_reference"]:
+        if getattr(a, flag):
+            base.append("--" + flag.replace("_", "-"))
+    if a.hf_repo:
+        base += ["--hf-repo", a.hf_repo]
+    ok = [subprocess.run(base + ["--seed", str(s)]).returncode == 0 for s in seeds]
     print(f"{sum(ok)}/{len(ok)} runs succeeded; index: {os.path.join(a.out, 'index.csv')}")
     sys.exit(0 if all(ok) else 1)
 
