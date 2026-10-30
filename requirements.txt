@@ -1,0 +1,9 @@
+torch>=2.3
+numpy
+scipy
+pandas
+h5py
+requests
+nvidia-ml-py
+huggingface_hub
+pytest

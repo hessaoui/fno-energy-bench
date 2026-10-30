@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+# weights, data and results live in Drive / Hugging Face, not in git
+*.pt
+*.hdf5
+*.h5
+*.zip
+work/
+results/
+pfm/
+.env
