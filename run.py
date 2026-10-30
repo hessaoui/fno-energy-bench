@@ -36,6 +36,8 @@ def parse():
     p.add_argument("--work", default=None, help="folder with weights and downloaded data (default: Drive in Colab)")
     p.add_argument("--out", default=None, help="results folder (default: <work>/results)")
     p.add_argument("--no-train", action="store_true", help="fail instead of training if the weights are missing")
+    p.add_argument("--retrain-reference", action="store_true",
+                   help="allow training seed-0 weights when the reference file is missing (results not comparable)")
     p.add_argument("--hf-repo", default=None, help="Hugging Face repo to fetch missing weights from, e.g. user/fno-energy-bench")
     return p.parse_args()
 
@@ -83,6 +85,11 @@ def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
         wpath = weights_path(work, ds, a.model, seed)
         if not os.path.exists(wpath) and a.hf_repo:
             fetch_from_hf(a.hf_repo, wpath, log)
+        ref_name = os.path.basename(wpath) in REFERENCE_WEIGHTS and not a.quick
+        if not os.path.exists(wpath) and ref_name and not a.retrain_reference:
+            raise FileNotFoundError(
+                f"reference weights missing: {wpath}. Put the paper's {os.path.basename(wpath)} in this folder "
+                f"(or pass --hf-repo). Seed 0 never retrains silently; use --retrain-reference only on purpose.")
         if not os.path.exists(wpath) and a.no_train:
             raise FileNotFoundError(f"weights missing: {wpath} (--no-train)")
         model, how = train_or_load(model, wpath, log=log, Xtr=ds.X_train, Ytr=ds.Y_train, **ds.train_kwargs)
