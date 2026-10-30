@@ -78,9 +78,28 @@ def measure_true_idle(settle_s, measure_s):
     return E / T, pstate()
 
 
+def host_info():
+    """Host CPU: it sets the launch-bound floor at small batch, so it is part of the measurement."""
+    import os
+    import platform
+    cpu = None
+    try:
+        for line in open("/proc/cpuinfo"):
+            if line.startswith("model name"):
+                cpu = line.split(":", 1)[1].strip()
+                break
+    except Exception:
+        cpu = platform.processor() or None
+    try:
+        hostname = platform.node()
+    except Exception:
+        hostname = None
+    return dict(cpu_model=cpu, cpu_count=os.cpu_count(), hostname=hostname, platform=platform.platform())
+
+
 def gpu_info(idle_w):
     info = dict(device=DEV, torch=torch.__version__, capability=list(CC), idle_true_W=idle_w,
-                bf16_real=CAN_BF16, fp8_real=CAN_FP8, nvml_error=NVML_ERROR)
+                bf16_real=CAN_BF16, fp8_real=CAN_FP8, nvml_error=NVML_ERROR, host=host_info())
     if NV is not None:
         s = lambda b: b.decode() if isinstance(b, bytes) else b
         info.update(name=s(pynvml.nvmlDeviceGetName(NV)), driver=s(pynvml.nvmlSystemGetDriverVersion()),
