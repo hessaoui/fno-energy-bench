@@ -60,6 +60,42 @@ def fetch_from_hf(repo, path, log):
         log(f"no weights on Hugging Face ({str(e).splitlines()[0][:120]})")
 
 
+def runtime_idle(proto, quick):
+    """True idle, measured once per machine boot and GPU, before any GPU work, then reused.
+
+    A second `run.py` in the same Colab runtime (e.g. a queue `run.py A ; run.py B`) would otherwise measure
+    'idle' right after minutes of GPU work and get a warm, inflated value. The first measurement of the boot is
+    cached in /tmp (emptied when a Colab runtime is recreated) and reused, with its origin recorded."""
+    import json
+    import time
+    from fnobench.energy import measure_true_idle, NV, pynvml
+    try:
+        boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+    except Exception:
+        boot = "unknown-boot"
+    try:
+        uuid = pynvml.nvmlDeviceGetUUID(NV) if NV is not None else "cpu"
+        uuid = uuid.decode() if isinstance(uuid, bytes) else uuid
+    except Exception:
+        uuid = "unknown-gpu"
+    cache = os.path.join("/tmp", f"fnobench_idle_{uuid}.json")
+    if not quick and os.path.exists(cache):
+        try:
+            c = json.load(open(cache))
+            if c.get("boot") == boot:
+                return c["idle_w"], c["pstate"], f"cached: first measurement of this boot ({c['when_utc']})"
+        except Exception:
+            pass
+    idle_w, ps = measure_true_idle(proto["idle_settle_s"], proto["idle_measure_s"])
+    if not quick:
+        try:
+            json.dump(dict(boot=boot, idle_w=idle_w, pstate=ps,
+                           when_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())), open(cache, "w"))
+        except Exception:
+            pass
+    return idle_w, ps, "measured now (first run.py of this boot)"
+
+
 def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
     import numpy as np
     import pandas as pd
@@ -79,7 +115,7 @@ def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
     proto = B.PROTOCOL_QUICK if a.quick else B.PROTOCOL_FULL
     run.save_meta(gpu=gpu, idle_true_W=idle_w, idle_pstate=idle_pstate, protocol=proto, data=a.data, model=a.model,
                   seed=seed, data_seed=a.data_seed, quick=a.quick, stages=a.stages, torch=torch.__version__,
-                  fresh_process=True, idle_measured_in=("parent process" if a.idle_w is not None else "this process"))
+                  fresh_process=True, idle_source=os.environ.get("FNOBENCH_IDLE_SOURCE", "this process"))
     summary = dict(gpu=tag, data=a.data, model=a.model, seed=seed, quick=a.quick)
     try:
         ds = get_dataset(a.data, work_dir=work, quick=a.quick, data_seed=a.data_seed, log=log)
@@ -202,10 +238,12 @@ def main():
     from fnobench.bench import PROTOCOL_FULL, PROTOCOL_QUICK
     from fnobench.energy import gpu_info, gpu_tag, measure_true_idle
     proto = PROTOCOL_QUICK if a.quick else PROTOCOL_FULL
+    idle_source = os.environ.get("FNOBENCH_IDLE_SOURCE", "parent process")   # inherited by child processes
     if a.idle_w is None:
-        idle_w, idle_ps = measure_true_idle(proto["idle_settle_s"], proto["idle_measure_s"])
+        idle_w, idle_ps, idle_source = runtime_idle(proto, a.quick)
     else:
         idle_w, idle_ps = a.idle_w, a.idle_pstate
+    os.environ["FNOBENCH_IDLE_SOURCE"] = idle_source
     gpu = gpu_info(idle_w)
     tag = gpu_tag(gpu)
     seeds = a.seeds if a.seeds is not None else [a.seed if a.seed is not None else 0]
