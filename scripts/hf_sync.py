@@ -20,7 +20,10 @@ def main():
     p.add_argument("--what", nargs="+", default=["weights", "results"], choices=["weights", "results"])
     a = p.parse_args()
     api = HfApi(token=os.environ.get("HF_TOKEN"))
-    api.create_repo(a.repo, repo_type="model", private=True, exist_ok=True)
+    try:   # a fine-grained token scoped to one existing repo cannot create repos: then just check it exists
+        api.repo_info(a.repo, repo_type="model")
+    except Exception:
+        api.create_repo(a.repo, repo_type="model", private=True, exist_ok=True)
     if "weights" in a.what:
         for f in sorted(glob.glob(os.path.join(a.work, "*.pt"))):
             api.upload_file(path_or_fileobj=f, path_in_repo=f"weights/{os.path.basename(f)}", repo_id=a.repo,
