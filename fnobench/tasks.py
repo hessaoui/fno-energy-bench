@@ -30,8 +30,8 @@ def field_accuracy(ds, variants, X=None, Y_phys=None):
 
 
 # ---------- crack task (e.g. fracture): decision metrics ----------
-def crack_scores(ds, pr, ref=None):
-    Y = ds.Y_test
+def crack_scores(ds, pr, ref=None, Y=None):
+    Y = ds.Y_test if Y is None else Y
     dt_ = dice_tol(pr, Y)
     useful = dt_ > ds.tolerances["dice_tol"]
     ex, sides = exit_metrics(pr, Y)
@@ -64,8 +64,17 @@ def persistence_baseline(ds):
     return float(dice_tol(ds.X_test[:, -1:], ds.Y_test).mean())
 
 
-def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4")):
-    """One layer at a time in low precision (emulated), the rest FP32; then keep the k most sensitive in FP32."""
+def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4"), n_select=80):
+    """Which layers change decisions in low precision, and how many must stay FP32.
+
+    To avoid selecting on the test set, layers are RANKED on a selection set taken from the end of the training
+    set (the model has seen it, but no test case is used for any choice); the resulting mixed-precision models
+    are then EVALUATED on the test set. One layer at a time in low precision (emulated), the rest FP32; then the
+    k most sensitive layers are kept in FP32 and all others are quantized."""
+    Xs, Ys = ds.X_train[-n_select:], ds.Y_train[-n_select:]
+    pred_s = lambda f: predict(f, Xs, ds.predict_bs).clamp(0, 1)
+    acc_s, ref_s = crack_scores(ds, pred_s(lambda x: model(x)), Y=Ys)
+    _, ref_s = crack_scores(ds, ref_s["pr"], Y=Ys)
     layers = quant_layers(model)
     nparams = {n: sum(p.numel() for p in m.parameters(recurse=False)) for n, m in model.named_modules() if n in layers}
     total = sum(nparams.values())
@@ -73,10 +82,11 @@ def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4")):
     for fmt in formats:
         for lay in layers:
             me = make_emulated(model, fmt, only={lay})
-            sc, _ = crack_scores(ds, predict(lambda x: me(x), ds.X_test, ds.predict_bs).clamp(0, 1), ref)
-            rows.append(dict(format=fmt, layer=lay, weight_share_pct=100 * nparams[lay] / total,
-                             d_chamfer_px=sc["chamfer_px"] - acc["fp32"]["chamfer_px"],
-                             d_exit_px=sc["exit_err_px"] - acc["fp32"]["exit_err_px"],
+            sc, _ = crack_scores(ds, pred_s(lambda x: me(x)), ref_s, Y=Ys)
+            rows.append(dict(format=fmt, layer=lay, ranked_on=f"train[-{n_select}:]",
+                             weight_share_pct=100 * nparams[lay] / total,
+                             d_chamfer_px=sc["chamfer_px"] - acc_s["chamfer_px"],
+                             d_exit_px=sc["exit_err_px"] - acc_s["exit_err_px"],
                              useful_flip_pct=sc["useful_flip_vs_fp32_pct"], exit_flip_pct=sc["exit_flip_vs_fp32_pct"]))
             del me
     sens = pd.DataFrame(rows)
@@ -88,7 +98,7 @@ def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4")):
             keep = set(order[:k])
             me = make_emulated(model, fmt, only=set(layers) - keep)
             sc, _ = crack_scores(ds, predict(lambda x: me(x), ds.X_test, ds.predict_bs).clamp(0, 1), ref)
-            mixed.append(dict(format=fmt, layers_kept_fp32=", ".join(order[:k]) or "none",
+            mixed.append(dict(format=fmt, evaluated_on="test", layers_kept_fp32=", ".join(order[:k]) or "none",
                               low_precision_weight_pct=100 * (1 - sum(nparams[c] for c in keep) / total),
                               **{c: sc[c] for c in ["dice_tol2px", "chamfer_px", "exit_err_px",
                                                     "useful_flip_vs_fp32_pct", "exit_flip_vs_fp32_pct"]}))
