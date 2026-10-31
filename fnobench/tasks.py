@@ -30,22 +30,38 @@ def field_accuracy(ds, variants, X=None, Y_phys=None):
 
 
 # ---------- crack task (e.g. fracture): decision metrics ----------
+def decision_name(ds):
+    """Name of the per-sample decision: 'exit' (exit point, pfm1) unless the dataset provides its own."""
+    return "exit" if ds.decision_fn is None else ds.decision_fn.name
+
+
 def crack_scores(ds, pr, ref=None, Y=None):
     Y = ds.Y_test if Y is None else Y
-    dt_ = dice_tol(pr, Y)
+    if ds.metric_mask is None:
+        pm, Ym = pr, Y
+    else:   # excluded pixels are zeroed in both fields: they neither count nor serve as a match
+        keep = (~ds.metric_mask).to(pr.dtype)
+        pm, Ym = pr * keep, Y * keep
+    dt_ = dice_tol(pm, Ym)
     useful = dt_ > ds.tolerances["dice_tol"]
-    ex, sides = exit_metrics(pr, Y)
-    exit_ok = ex <= ds.tolerances["exit_px"]
-    r_ = dict(pr=pr, useful=useful, exit_ok=exit_ok, sides=sides)
+    if ds.decision_fn is None:
+        err, sides = exit_metrics(pr, Y)
+        ok = err <= ds.tolerances["exit_px"]
+        dn = "exit"
+    else:
+        err, ok, dn = ds.decision_fn(pr, Y)
+        sides = None
+    r_ = dict(pr=pr, useful=useful, ok=ok, sides=sides)
     ref = ref or r_
-    out = dict(dice_tol2px=float(dt_.mean()), dice_strict=float(dice(pr, Y).mean()),
-               rel_l2=float(rel_l2(pr, Y).mean()), chamfer_px=float(chamfer(pr, Y).mean()),
-               exit_err_px=float(ex.mean()), useful_pct=float(100 * useful.float().mean()),
-               exit_ok_pct=float(100 * exit_ok.float().mean()),
-               useful_flip_vs_fp32_pct=float(100 * (useful != ref["useful"]).float().mean()),
-               exit_flip_vs_fp32_pct=float(100 * (exit_ok != ref["exit_ok"]).float().mean()),
-               side_flip_vs_fp32_pct=float(100 * np.mean([a != b for a, b in zip(sides, ref["sides"])])),
-               pixel_flip_vs_fp32_pct=float(100 * ((pr > 0.5) != (ref["pr"] > 0.5)).float().mean()))
+    out = {"dice_tol2px": float(dt_.mean()), "dice_strict": float(dice(pm, Ym).mean()),
+           "rel_l2": float(rel_l2(pr, Y).mean()), "chamfer_px": float(chamfer(pm, Ym).mean()),
+           f"{dn}_err_px": float(err.mean()), "useful_pct": float(100 * useful.float().mean()),
+           f"{dn}_ok_pct": float(100 * ok.float().mean()),
+           "useful_flip_vs_fp32_pct": float(100 * (useful != ref["useful"]).float().mean()),
+           f"{dn}_flip_vs_fp32_pct": float(100 * (ok != ref["ok"]).float().mean())}
+    if sides is not None:
+        out["side_flip_vs_fp32_pct"] = float(100 * np.mean([a != b for a, b in zip(sides, ref["sides"])]))
+    out["pixel_flip_vs_fp32_pct"] = float(100 * ((pr > 0.5) != (ref["pr"] > 0.5)).float().mean())
     return out, r_
 
 
@@ -64,13 +80,20 @@ def persistence_baseline(ds):
     return float(dice_tol(ds.X_test[:, -1:], ds.Y_test).mean())
 
 
-def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4"), n_select=80):
+def baseline_scores(ds):
+    """Tolerant Dice (same mask as the model) of each fixed prediction in ds.baselines, on the test set."""
+    return {name: crack_scores(ds, p.expand_as(ds.Y_test).clone())[0]["dice_tol2px"] for name, p in ds.baselines.items()}
+
+
+def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4"), n_select=None):
     """Which layers change decisions in low precision, and how many must stay FP32.
 
     To avoid selecting on the test set, layers are RANKED on a selection set taken from the end of the training
     set (the model has seen it, but no test case is used for any choice); the resulting mixed-precision models
     are then EVALUATED on the test set. One layer at a time in low precision (emulated), the rest FP32; then the
     k most sensitive layers are kept in FP32 and all others are quantized."""
+    n_select = n_select or ds.sensitivity_select
+    dn = decision_name(ds)
     Xs, Ys = ds.X_train[-n_select:], ds.Y_train[-n_select:]
     pred_s = lambda f: predict(f, Xs, ds.predict_bs).clamp(0, 1)
     acc_s, ref_s = crack_scores(ds, pred_s(lambda x: model(x)), Y=Ys)
@@ -86,11 +109,12 @@ def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4"), n_select
             rows.append(dict(format=fmt, layer=lay, ranked_on=f"train[-{n_select}:]",
                              weight_share_pct=100 * nparams[lay] / total,
                              d_chamfer_px=sc["chamfer_px"] - acc_s["chamfer_px"],
-                             d_exit_px=sc["exit_err_px"] - acc_s["exit_err_px"],
-                             useful_flip_pct=sc["useful_flip_vs_fp32_pct"], exit_flip_pct=sc["exit_flip_vs_fp32_pct"]))
+                             **{f"d_{dn}_px": sc[f"{dn}_err_px"] - acc_s[f"{dn}_err_px"]},
+                             useful_flip_pct=sc["useful_flip_vs_fp32_pct"],
+                             **{f"{dn}_flip_pct": sc[f"{dn}_flip_vs_fp32_pct"]}))
             del me
     sens = pd.DataFrame(rows)
-    sens["score"] = sens.useful_flip_pct + sens.exit_flip_pct + sens.d_chamfer_px.clip(lower=0) * 10
+    sens["score"] = sens.useful_flip_pct + sens[f"{dn}_flip_pct"] + sens.d_chamfer_px.clip(lower=0) * 10
     mixed = []
     for fmt in formats:
         order = sens[sens.format == fmt].sort_values("score", ascending=False).layer.tolist()
@@ -100,8 +124,8 @@ def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4"), n_select
             sc, _ = crack_scores(ds, predict(lambda x: me(x), ds.X_test, ds.predict_bs).clamp(0, 1), ref)
             mixed.append(dict(format=fmt, evaluated_on="test", layers_kept_fp32=", ".join(order[:k]) or "none",
                               low_precision_weight_pct=100 * (1 - sum(nparams[c] for c in keep) / total),
-                              **{c: sc[c] for c in ["dice_tol2px", "chamfer_px", "exit_err_px",
-                                                    "useful_flip_vs_fp32_pct", "exit_flip_vs_fp32_pct"]}))
+                              **{c: sc[c] for c in ["dice_tol2px", "chamfer_px", f"{dn}_err_px",
+                                                    "useful_flip_vs_fp32_pct", f"{dn}_flip_vs_fp32_pct"]}))
             del me
     return sens, pd.DataFrame(mixed)
 

@@ -56,6 +56,29 @@ def exit_metrics(pred, true, thr=0.5, cap=64.0):
     return torch.tensor(errs, dtype=torch.float32), sides
 
 
+def crack_centre_cols(field, rows, thr=0.5):
+    """(N, len(rows)) mean column of the pixels > thr in each given row; NaN where the row has none."""
+    m = field[:, 0, list(rows), :] > thr                                   # (N, R, W)
+    cols = torch.arange(m.shape[-1], dtype=torch.float64)
+    n = m.sum(-1)
+    return torch.where(n > 0, (m.double() * cols).sum(-1) / n.clamp(min=1), torch.full(n.shape, float("nan"),
+                                                                                       dtype=torch.float64))
+
+
+class PathDecision:
+    """Crack-path decision: path_err = max over `rows` of |centre column (pred) - centre column (true)| in px,
+    capped at `cap` when either field has no crack pixel in one of the rows; ok if path_err <= tol_px."""
+    name = "path"
+
+    def __init__(self, rows, tol_px, cap=64.0, thr=0.5):
+        self.rows, self.tol_px, self.cap, self.thr = tuple(rows), tol_px, cap, thr
+
+    def __call__(self, pred, true):
+        d = (crack_centre_cols(pred, self.rows, self.thr) - crack_centre_cols(true, self.rows, self.thr)).abs()
+        err = torch.nan_to_num(d, nan=self.cap).clamp(max=self.cap).max(1).values.float()
+        return err, err <= self.tol_px, self.name
+
+
 def broken(mask):
     """'Broken specimen': the crack reaches two opposite boundaries."""
     m = mask[:, 0]

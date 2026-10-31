@@ -154,13 +154,25 @@ def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
             min_useful = 0.99
         else:
             acc, ref = T.crack_accuracy(ds, variants)
-            base = T.persistence_baseline(ds)
-            run.save_meta(persistence_dice_tol=base)
-            if acc["fp32"]["dice_tol2px"] <= base + 0.02:
-                log("WARNING: the model does not beat persistence; differences between formats are not interpretable")
-            ex32 = acc["fp32"]["exit_ok_pct"]
-            # a configuration counts as useful only if it keeps (within 1 point) the FP32 exit-point decisions
-            frac = {k: (v["useful_pct"] / 100 if v["exit_ok_pct"] >= ex32 - 1 else 0.0) for k, v in acc.items()}
+            if ds.baselines is None:
+                base = T.persistence_baseline(ds)
+                run.save_meta(persistence_dice_tol=base)
+                if acc["fp32"]["dice_tol2px"] <= base + 0.02:
+                    log("WARNING: the model does not beat persistence; differences between formats are not interpretable")
+            else:
+                bases = T.baseline_scores(ds)
+                run.save_meta(baselines_dice_tol=bases)
+                log("baselines (tolerant Dice): " + ", ".join(f"{k} {v:.3f}" for k, v in bases.items())
+                    + f" | fp32 model {acc['fp32']['dice_tol2px']:.3f}")
+                for k, v in bases.items():
+                    if acc["fp32"]["dice_tol2px"] <= v + 0.02:
+                        log(f"WARNING: the model does not beat the baseline '{k}'; "
+                            "differences between formats are not interpretable")
+            dn = T.decision_name(ds)
+            ex32 = acc["fp32"][f"{dn}_ok_pct"]
+            # a configuration counts as useful only if it keeps (within 1 point) the FP32 decisions
+            # (exit point for pfm1, crack path for mmcp)
+            frac = {k: (v["useful_pct"] / 100 if v[f"{dn}_ok_pct"] >= ex32 - 1 else 0.0) for k, v in acc.items()}
             min_useful = frac["fp32"] - 0.01
         run.save_table("accuracy", pd.DataFrame(acc).T.rename_axis("variant").reset_index())
         summary.update(fp32_useful=frac["fp32"])

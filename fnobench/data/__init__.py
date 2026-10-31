@@ -26,6 +26,11 @@ class Dataset:
     at_resolution: Optional[Callable] = None     # optional: s -> (X_s, Y_s_physical) for the resolution sweep
     info: dict = field(default_factory=dict)     # provenance (DOI, licence, sizes...), saved in meta.json
     predict_bs: int = 32
+    # crack task only. Defaults keep the behaviour of pfm1: exit-point decision, every pixel counted, no extra baselines.
+    decision_fn: Optional[Callable] = None       # (pred, true) -> (err_px, ok, name); replaces the exit point
+    metric_mask: Optional[torch.Tensor] = None   # (H, W) bool, True = pixel excluded from Dice and chamfer
+    baselines: Optional[dict] = None             # name -> (1, 1, H, W) prediction; replaces persistence
+    sensitivity_select: int = 80                 # training samples used to rank layers
 
 
 def _darcy(**kw):
@@ -38,10 +43,16 @@ def _pfm1(**kw):
     return pfm_hamdi.load(variant="lite_1crack", **kw)
 
 
+def _mmcp(**kw):
+    from . import mmcp
+    return mmcp.load(**kw)
+
+
 DATASETS = {
     "darcy": _darcy,
     "pfm1": _pfm1,          # Hamdi et al., phase-field fracture, 1 crack (the "rupture" case of v1-v4)
     "rupture": _pfm1,       # alias kept for continuity with the notebooks
+    "mmcp": _mmcp,          # Mechanical MNIST Crack Path (Mohammadzadeh & Lejeune), crack path varies per sample
 }
 
 

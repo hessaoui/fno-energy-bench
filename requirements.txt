@@ -4,6 +4,7 @@ scipy
 pandas
 h5py
 requests
+py7zr
 nvidia-ml-py
 huggingface_hub
 pytest
