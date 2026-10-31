@@ -44,8 +44,11 @@ def parse():
     return p.parse_args()
 
 
-def weights_path(work, ds, model, seed):
+def weights_path(work, ds, model, seed, quick=False):
+    """<base>.pt / <base>_s<seed>.pt; with --quick, <base>_quick.pt / <base>_quick_s<seed>.pt, so that a smoke
+    test can never leave weights that a full run would load."""
     base = ds.weights_name if model == "fno" else f"{model}_{ds.name}"
+    base += "_quick" if quick else ""
     return os.path.join(work, f"{base}.pt" if seed == 0 else f"{base}_s{seed}.pt")
 
 
@@ -121,7 +124,7 @@ def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
         ds = get_dataset(a.data, work_dir=work, quick=a.quick, data_seed=a.data_seed, log=log)
         seed_all(seed)
         model = build_model(a.model, **ds.model_kwargs)
-        wpath = weights_path(work, ds, a.model, seed)
+        wpath = weights_path(work, ds, a.model, seed, a.quick)
         if not os.path.exists(wpath) and a.hf_repo:
             fetch_from_hf(a.hf_repo, wpath, log)
         ref_name = os.path.basename(wpath) in REFERENCE_WEIGHTS and not a.quick
@@ -161,12 +164,14 @@ def one_run(a, seed, idle_w, idle_pstate, gpu, tag):
                     log("WARNING: the model does not beat persistence; differences between formats are not interpretable")
             else:
                 bases = T.baseline_scores(ds)
-                run.save_meta(baselines_dice_tol=bases)
-                log("baselines (tolerant Dice): " + ", ".join(f"{k} {v:.3f}" for k, v in bases.items())
-                    + f" | fp32 model {acc['fp32']['dice_tol2px']:.3f}")
-                for k, v in bases.items():
-                    if acc["fp32"]["dice_tol2px"] <= v + 0.02:
-                        log(f"WARNING: the model does not beat the baseline '{k}'; "
+                run.save_meta(baselines=bases)
+                u32 = acc["fp32"]["useful_pct"] / 100
+                log("baselines (useful fraction | tolerant Dice): "
+                    + ", ".join(f"{k} {v['useful_pct'] / 100:.3f} | {v['dice_tol2px']:.3f}" for k, v in bases.items())
+                    + f" || fp32 model {u32:.3f} | {acc['fp32']['dice_tol2px']:.3f}")
+                for k, v in bases.items():   # compared on the fraction of useful predictions (margin 0.02)
+                    if u32 <= v["useful_pct"] / 100 + 0.02:
+                        log(f"WARNING: the model does not beat the baseline '{k}' on the useful fraction; "
                             "differences between formats are not interpretable")
             dn = T.decision_name(ds)
             ex32 = acc["fp32"][f"{dn}_ok_pct"]

@@ -36,7 +36,7 @@ CACHE = "mmcp_64.npz"
 NOTCH_ROW, NOTCH_COLS = 19, range(0, 16)       # file orientation; identical in all 70,000 damage maps
 PATH_ROWS = (25, 35, 45)
 
-DECISIONS = """\
+DECISIONS_1 = """\
 1. Decision metric. The exit point does not exist in this data, so for mmcp:
    - PRIMARY "useful": tolerant Dice (r = 2 px) > 0.7, computed EXCLUDING the notch pixels
      (row 19, columns 0–15 in file orientation). The notch is identical in all 70,000 samples; keeping it
@@ -73,6 +73,44 @@ DECISIONS = """\
    the four sha256 values you measured today as constants in the loader. Refuse a file whose hash differs.
 """
 
+DECISIONS_2 = """\
+1. "Useful" for mmcp, per sample = tolerant Dice > 0.7 (notch excluded) AND path_ok (path_err ≤ 2.5 px).
+   Reason to record: "Decided after computing baselines, before any model training: Dice alone is met by a
+   constant mean field on 86.5 % of test samples, so it does not identify useful predictions."
+   - E_u for mmcp uses this joint per-sample fraction as denominator.
+   - The policy gate stays as it is (keep FP32's path decisions within 1 point).
+   - The WARNING compares FP32 with the baselines on the JOINT useful fraction (margin 0.02), not on Dice.
+   - pfm1 and darcy stay exactly as they are (their definitions were frozen before their results);
+     the paper will state the difference explicitly. Keep them bit-identical.
+
+2. Add a third baseline (c) "median training path": for each row from 19 to the median last crack row,
+   the median of the training crack-centre columns; rasterize it 1 px wide, plus the notch.
+   Report Dice, path_err, path_ok and the joint useful fraction for (a), (b), (c). Keep (a) as built
+   (deterministic tie-break is fine; write the tie rule in info).
+
+3. Input naming in info: "normalized rigidity val ∈ (0, 1]; rigidity ratio r = 1 + 3·val ∈ [1, 4]
+   (phase_field_scc.py:156–160, fm = 4); E, G_f, f_t scale with r." Orientation: "file row 0 = physical
+   bottom (y increases with row); notch at y = 0.3 (row 19); cracks grow upward toward the loaded top edge;
+   path rows 25/35/45 ≈ y = 0.40/0.55/0.71." Also record the two discrepancies you found (d_min in generator vs
+   simulation; 64×64 mat grid and 256→64 damage downsampling not produced by code in the repo), with the commit
+   bb809e9 you read.
+
+4. Fix quick-run weights for every dataset: when --quick, weights are named `<name>_quick.pt` (and
+   `<name>_quick_s<seed>.pt`), so a quick run can never leave weights a full run would load. Add a CPU test.
+
+5. Cache hashing: write a sidecar `mmcp_64.npz.sha256` with size and mtime; recompute the hash only if they
+   change. Keep the archive size+sha256 checks as they are.
+"""
+
+# All decisions, frozen before any model training, in the order they were taken.
+DECISIONS = [
+    dict(date="2026-10-31", when="after inspecting the data, before writing the loader", text=DECISIONS_1),
+    dict(date="2026-10-31", when="after computing baselines (a) and (b), before any model training",
+         reason="Decided after computing baselines, before any model training: Dice alone is met by a constant mean "
+                "field on 86.5 % of test samples, so it does not identify useful predictions.",
+         text=DECISIONS_2),
+]
+
 
 def _sha256(path):
     h = hashlib.sha256()
@@ -80,6 +118,23 @@ def _sha256(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _cached_sha256(path):
+    """sha256 of a large file, recomputed only when its size or mtime differ from the sidecar <path>.sha256."""
+    import json
+    side = path + ".sha256"
+    st = os.stat(path)
+    try:
+        s = json.load(open(side))
+        if s["bytes"] == st.st_size and s["mtime_ns"] == st.st_mtime_ns:
+            return s["sha256"]
+    except (OSError, ValueError, KeyError):
+        pass
+    h = _sha256(path)
+    with open(side, "w") as f:
+        json.dump(dict(sha256=h, bytes=st.st_size, mtime_ns=st.st_mtime_ns), f)
+    return h
 
 
 def _check(path, size, sha):
@@ -182,12 +237,32 @@ def notch_mask():
     return m
 
 
+def median_path(Y):
+    """Baseline (c): rows NOTCH_ROW..median last crack row; in each, the median over training samples of the crack
+    centre column (samples without crack pixel in that row ignored), rounded half up; consecutive rows joined by
+    a horizontal run on the upper row (1 px wide, 8-connected); plus the notch. Returns (field, last_row)."""
+    b = Y.astype(bool)
+    last = int(np.floor(np.median([np.where(y.any(1))[0].max() for y in b]) + 0.5))
+    n = b.sum(2)
+    centre = np.where(n > 0, (b * np.arange(RES)).sum(2) / np.maximum(n, 1), np.nan)
+    rows = list(range(NOTCH_ROW, last + 1))
+    cols = [int(np.floor(np.nanmedian(centre[:, r]) + 0.5)) for r in rows]
+    f = np.zeros((RES, RES), dtype=np.float32)
+    f[NOTCH_ROW, list(NOTCH_COLS)] = 1.0
+    for i, (r, c) in enumerate(zip(rows, cols)):
+        f[r, c] = 1.0
+        if i + 1 < len(cols) and abs(cols[i + 1] - c) > 1:
+            step = 1 if cols[i + 1] > c else -1
+            f[r, c:cols[i + 1]:step] = 1.0
+    return f, last
+
+
 def load(work_dir, quick=False, data_seed=0, log=print):
     data_dir = os.path.join(work_dir, "mmcp")
     os.makedirs(data_dir, exist_ok=True)
     _download(data_dir, log)
     arr, cpath = _cache(data_dir, log)
-    csha = _sha256(cpath)
+    csha = _cached_sha256(cpath)
     n_tr, n_te = (512, 128) if quick else (N["train"], N["test"])   # official split; quick: first samples of each
     Xtr, Xte = arr["X_train"][:n_tr], arr["X_test"][:n_te]
     Ytr, Yte = arr["Y_train"][:n_tr], arr["Y_test"][:n_te]
@@ -207,8 +282,10 @@ def load(work_dir, quick=False, data_seed=0, log=print):
     top = np.argsort(-mean_field.ravel(), kind="stable")[:k]
     base_a = np.zeros(RES * RES, dtype=np.float32)
     base_a[top] = 1.0
+    base_c, last_row = median_path(Ytr)
     baselines = {"mean_train_area_matched": torch.from_numpy(base_a.reshape(1, 1, RES, RES)),
-                 "all_zero": torch.zeros(1, 1, RES, RES)}
+                 "all_zero": torch.zeros(1, 1, RES, RES),
+                 "median_train_path": torch.from_numpy(base_c.reshape(1, 1, RES, RES))}
     log(f"mmcp: train {n_tr} / test {n_te} (official split) | input mean {mu:.4f} sd {sd:.4f} (train) | "
         f"median damaged area {median_area:g} px | notch present in 100 % of training maps")
 
@@ -220,22 +297,44 @@ def load(work_dir, quick=False, data_seed=0, log=print):
         train_kwargs=dict(epochs=3 if quick else 50, lr=1e-3, bs=32, loss="mse_dice"),
         resolution=RES, tolerances=dict(dice_tol=0.7, path_px=2.5),
         decision_fn=PathDecision(PATH_ROWS, tol_px=2.5), metric_mask=notch_mask(), baselines=baselines,
-        sensitivity_select=min(1000, n_tr),
+        sensitivity_select=min(1000, n_tr), useful_needs_decision=True,
         info=dict(
             source="Mechanical MNIST Crack Path, Mohammadzadeh & Lejeune (2021), OpenBU", handle=HANDLE,
             licence="CC BY-SA 4.0 (Fashion-MNIST bitmaps: MIT, Zalando)", files=files,
             cache=dict(path=cpath, sha256=csha, bytes=os.path.getsize(cpath)),
             n_train=n_tr, n_test=n_te, split="official OpenBU train/test split, samples in file-index order",
-            input="material field derived from the rigidity ratio (mat<i>.txt), 64x64, normalized with training "
+            input="mat<i>.txt: normalized rigidity val ∈ (0, 1]; rigidity ratio r = 1 + 3·val ∈ [1, 4] "
+                  "(phase_field_scc.py:156–160, fm = 4); E, G_f, f_t scale with r. 64x64, normalized with training "
                   f"mean {mu:.6g} and sd {sd:.6g}",
             target="final damage (dmg<i>.txt, binary), 64x64, clamped to [0, 1]",
-            orientation="file orientation everywhere (row index = file line)",
+            orientation="file row 0 = physical bottom (y increases with row); notch at y = 0.3 (row 19); cracks grow "
+                        "upward toward the loaded top edge; path rows 25/35/45 ≈ y = 0.40/0.55/0.71. All arrays and "
+                        "metrics use file orientation.",
+            simulation_code=dict(
+                repo="https://github.com/saeedmhz/phase-field", commit="bb809e97847f8ea4f6047e2bffc04530849c77e3",
+                evidence=["code/matdist_generator.py:37 returns val = 1 if d < d_min else d_min/(beta*d_min + (1-beta)*d)",
+                          "code/phase_field_scc.py:123 fm = 4; :156 rigidity ratio (val*(fm - 1) + 1); :158-160 G_f, "
+                          "f_t, E scaled by (val*(fm - 1) + 1)",
+                          "code/matdist_generator.py:23-25 and phase_field_scc.py:48-50: y increases with the row index",
+                          "code/phase_field_scc.py:192 notch at y = -0.2 (domain [-0.5, 0.5]), x <= -0.25"],
+                discrepancies=["d_min differs: generator (0.25/28)**2 (matdist_generator.py:29) vs simulation "
+                               "(eta*0.3/28)**2 = (0.21/28)**2 (phase_field_scc.py:141)",
+                               "the 64x64 mat grid and the 256->64 damage downsampling are not produced by code in "
+                               "the repository (the generator writes res = 1024; the simulation writes 256x256)"]),
             notch=dict(row=NOTCH_ROW, cols=[NOTCH_COLS.start, NOTCH_COLS.stop - 1],
                        excluded_from=["dice_tol", "dice_strict", "chamfer"]),
             path_rows=list(PATH_ROWS),
+            useful="per sample: tolerant Dice (r = 2 px, notch excluded) > 0.7 AND path_err <= 2.5 px; "
+                   "E_u uses this joint fraction (differs from pfm1, where useful = tolerant Dice only)",
             tolerance_justification="dice_tol 0.7 as pfm1; path 2.5 px at 64^2 is the same share of the domain width "
                                     "(3.9 %) as 5 px at 128^2 for pfm1",
             baseline_a=dict(median_damaged_area_px=median_area, k_pixels=k,
-                            rule="k highest pixels of the mean training damage field (stable order)"),
+                            rule="k highest pixels of the mean training damage field; ties broken by numpy "
+                                 "argsort(-mean, kind='stable'), i.e. lowest flat index (row-major) first"),
+            baseline_c=dict(last_row=last_row,
+                            rule="rows 19..median last crack row (median rounded half up); per row, median over "
+                                 "training samples of the crack-centre column (rows without crack ignored), rounded "
+                                 "half up; consecutive rows joined by a horizontal run on the upper row (1 px wide, "
+                                 "8-connected); plus the notch"),
             decisions=DECISIONS),
     )

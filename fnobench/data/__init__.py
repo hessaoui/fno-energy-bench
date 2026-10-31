@@ -31,6 +31,7 @@ class Dataset:
     metric_mask: Optional[torch.Tensor] = None   # (H, W) bool, True = pixel excluded from Dice and chamfer
     baselines: Optional[dict] = None             # name -> (1, 1, H, W) prediction; replaces persistence
     sensitivity_select: int = 80                 # training samples used to rank layers
+    useful_needs_decision: bool = False          # True: useful per sample = Dice ok AND decision ok (mmcp)
 
 
 def _darcy(**kw):

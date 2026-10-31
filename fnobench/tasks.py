@@ -51,6 +51,8 @@ def crack_scores(ds, pr, ref=None, Y=None):
     else:
         err, ok, dn = ds.decision_fn(pr, Y)
         sides = None
+    if ds.useful_needs_decision:
+        useful = useful & ok
     r_ = dict(pr=pr, useful=useful, ok=ok, sides=sides)
     ref = ref or r_
     out = {"dice_tol2px": float(dt_.mean()), "dice_strict": float(dice(pm, Ym).mean()),
@@ -81,8 +83,14 @@ def persistence_baseline(ds):
 
 
 def baseline_scores(ds):
-    """Tolerant Dice (same mask as the model) of each fixed prediction in ds.baselines, on the test set."""
-    return {name: crack_scores(ds, p.expand_as(ds.Y_test).clone())[0]["dice_tol2px"] for name, p in ds.baselines.items()}
+    """Scores of each fixed prediction in ds.baselines on the test set, with the same metrics as the model."""
+    dn = decision_name(ds)
+    keys = ["dice_tol2px", f"{dn}_err_px", f"{dn}_ok_pct", "useful_pct"]
+    out = {}
+    for name, p in ds.baselines.items():
+        sc = crack_scores(ds, p.expand_as(ds.Y_test).clone())[0]
+        out[name] = {k: sc[k] for k in keys}
+    return out
 
 
 def layer_sensitivity(ds, model, acc, ref, formats=("fp8_e5m2", "fp4"), n_select=None):

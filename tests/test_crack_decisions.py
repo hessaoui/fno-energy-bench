@@ -64,3 +64,43 @@ def test_pfm1_default_keeps_exit_columns():
     assert list(out) == ["dice_tol2px", "dice_strict", "rel_l2", "chamfer_px", "exit_err_px", "useful_pct",
                          "exit_ok_pct", "useful_flip_vs_fp32_pct", "exit_flip_vs_fp32_pct", "side_flip_vs_fp32_pct",
                          "pixel_flip_vs_fp32_pct"]
+
+
+def test_useful_is_joint_when_required():
+    true = torch.cat([crack(diagonal())] * 2)
+    pred = torch.cat([crack(diagonal(1)), crack(diagonal(3))])    # both close in Dice; the second fails the path
+    ds = ds_for(true, masked=True)
+    alone = T.crack_scores(ds, pred)[1]["useful"].tolist()
+    ds.useful_needs_decision = True
+    joint = T.crack_scores(ds, pred)[1]["useful"].tolist()
+    assert alone == [True, True] and joint == [True, False]
+
+
+def test_median_path_baseline():
+    from fnobench.data.mmcp import median_path
+    Y = torch.cat([crack(diagonal()), crack(diagonal()), crack(diagonal(2))])[:, 0].numpy()
+    f, last = median_path(Y)
+    assert last == 52
+    assert f[19, :16].all()                                     # notch
+    assert all(f[r].sum() >= 1 for r in range(19, 53)) and f[53:].sum() == 0
+    assert f[30, 50] == 1                                       # median of 50, 50, 52
+    p = torch.from_numpy(f)[None, None]
+    err, ok, _ = PathDecision(PATH_ROWS, tol_px=2.5)(p, crack(diagonal()))
+    assert err.item() == 0.0 and ok.item()
+
+
+def test_cache_hash_sidecar(tmp_path):
+    from fnobench.data import mmcp
+    f = tmp_path / "x.bin"
+    f.write_bytes(b"abc")
+    h = mmcp._cached_sha256(str(f))
+    assert h == mmcp._sha256(str(f)) and (tmp_path / "x.bin.sha256").exists()
+    calls = []
+    orig = mmcp._sha256
+    mmcp._sha256 = lambda p: calls.append(p) or orig(p)
+    try:
+        assert mmcp._cached_sha256(str(f)) == h and calls == []        # unchanged: no rehash
+        f.write_bytes(b"abcd")
+        assert mmcp._cached_sha256(str(f)) != h and len(calls) == 1    # size changed: rehash
+    finally:
+        mmcp._sha256 = orig
