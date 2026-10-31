@@ -146,8 +146,36 @@ def _check(path, size, sha):
     return None if h == sha else f"sha256 {h}, expected {sha}"
 
 
-def _download(data_dir, log):
+DOWNLOAD_URL = "https://open.bu.edu/bitstreams/{}/download"
+# OpenBU answered 403 to a Colab (Google Cloud) machine on 2026-10-31 while the same URLs worked from a laptop.
+_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/120.0.0.0 Safari/537.36", "Accept": "application/octet-stream,*/*"}
+
+
+def _fetch(uid, dest):
+    """Try the DSpace content endpoint, then the public download URL. Returns None or the reason of failure.
+    A response that is HTML (login page) is a failure, whatever its status."""
     import requests
+    reasons = []
+    for tmpl in (CONTENT_URL, DOWNLOAD_URL):
+        url = tmpl.format(uid)
+        try:
+            with requests.get(url, stream=True, timeout=300, headers=_HEADERS) as r:
+                ctype = r.headers.get("content-type", "")
+                if r.status_code != 200 or "html" in ctype:
+                    reasons.append(f"{url}: HTTP {r.status_code}, {ctype or 'no content-type'}")
+                    continue
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+                return None
+        except Exception as e:
+            reasons.append(f"{url}: {str(e).splitlines()[0][:150]}")
+    return "; ".join(reasons)
+
+
+def _download(data_dir, log):
+    missing = []
     for name, (uid, size, sha) in FILES.items():
         path = os.path.join(data_dir, name)
         if os.path.exists(path):
@@ -156,16 +184,19 @@ def _download(data_dir, log):
                 continue
             raise RuntimeError(f"{path} is present but wrong ({bad}); remove it to download it again")
         log(f"downloading {name} ({size / 1e6:.1f} MB)")
-        with requests.get(CONTENT_URL.format(uid), stream=True, timeout=300) as r:
-            if r.status_code != 200:
-                raise RuntimeError(f"{name}: HTTP {r.status_code} from {CONTENT_URL.format(uid)}")
-            with open(path + ".part", "wb") as f:
-                for chunk in r.iter_content(1 << 20):
-                    f.write(chunk)
+        why = _fetch(uid, path + ".part")
+        if why is not None:
+            missing.append(f"{name}: {why}")
+            continue
         bad = _check(path + ".part", size, sha)
         if bad is not None:
             raise RuntimeError(f"{name} refused: {bad} (left as {path}.part)")
         os.replace(path + ".part", path)
+    if missing:
+        raise RuntimeError(
+            "OpenBU refused the download from this machine. Copy the four archives (from a machine where the "
+            f"download works, e.g. your laptop's work/mmcp/) into {data_dir} and run again; their size and "
+            "sha256 are checked.\n  " + "\n  ".join(missing))
 
 
 def _parse_archive(path, prefix, n, dtype):
@@ -260,7 +291,10 @@ def median_path(Y):
 def load(work_dir, quick=False, data_seed=0, log=print):
     data_dir = os.path.join(work_dir, "mmcp")
     os.makedirs(data_dir, exist_ok=True)
-    _download(data_dir, log)
+    if os.path.exists(os.path.join(data_dir, CACHE)):
+        log(f"mmcp: using the existing cache {CACHE} (archives not needed)")
+    else:
+        _download(data_dir, log)
     arr, cpath = _cache(data_dir, log)
     csha = _cached_sha256(cpath)
     n_tr, n_te = (512, 128) if quick else (N["train"], N["test"])   # official split; quick: first samples of each
