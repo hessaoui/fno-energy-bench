@@ -46,3 +46,7 @@ Add a dataset: see `fnobench/data/_template.py` and `CLAUDE.md`.
 
 With the reference weights, `python run.py --data darcy --stages accuracy` reproduces notebook v3:
 relative L2 0.93 % (FP32), 1.59 % (FP8 e4m3, emulated), 2.44 % (FP8 e5m2), 8.01 % (FP4, 1.5 % useful).
+
+## Licence
+
+MIT (see `LICENSE`).
