@@ -3,6 +3,11 @@
 Energy per useful prediction for neural-operator inference: one measurement protocol, any dataset, model,
 precision and GPU.
 
+Independent research project by Hamza Essaoui ([GitHub](https://github.com/hessaoui)). Tested on NVIDIA T4, L4,
+A100 and RTX PRO 6000 GPUs (Google Colab): FP32, FP16, BF16 and real FP8, each in eager mode, with CUDA Graphs
+and with `torch.compile`; FP8 and FP4 are also emulated, for accuracy only. Measured: latency P50/P99, GPU energy (NVML, idle-corrected,
+A/A noise bands), accuracy and physical decisions changed versus FP32.
+
 **Metric.** E_u = GPU energy / number of predictions that meet a declared physical tolerance.
 A configuration that is fast but wrong pays for its wrong answers.
 
