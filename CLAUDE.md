@@ -1,7 +1,7 @@
 # Instructions for Claude (and any human) working in this repository
 
-This repository measures **energy per useful prediction** of neural-operator inference (PhD of Hamza Essaoui,
-supervisors Soliman El Kabir and Somdatta Goswami). Results go into peer-reviewed papers: **no number without a run,
+This repository measures **energy per useful prediction** of neural-operator inference (independent research project
+of Hamza Essaoui). Results go into peer-reviewed papers: **no number without a run,
 no run without provenance.**
 
 ## How to run

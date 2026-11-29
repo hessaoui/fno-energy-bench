@@ -93,7 +93,7 @@ def build_model(name, cin, cout, modes, width, layers=4, residual_last=False):
     if name == "fno":
         net = FNO2d(cin=cin, cout=cout, modes=modes, width=width, layers=layers)
     elif name == "deeponet":
-        raise NotImplementedError("DeepONet: to be added (Goswami group variants). See CLAUDE.md, 'Adding a model'.")
+        raise NotImplementedError("DeepONet: planned, not implemented yet. See CLAUDE.md, 'Adding a model'.")
     else:
         raise ValueError(f"unknown model {name!r}; available: {MODELS}")
     return ResidualLast(net) if residual_last else net
